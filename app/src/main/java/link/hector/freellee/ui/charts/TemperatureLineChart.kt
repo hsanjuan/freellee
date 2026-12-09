@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -107,13 +108,17 @@ fun TemperatureLineChart(
     val valueMin = ticks.first()
     val valueMax = ticks.last()
 
-    // 0 = flat placeholder at 30 °C, 1 = the real readings. Runs both when loading finishes and
-    // whenever the Data tab becomes active again.
+    // Keep a chart that already has readings on screen while it refreshes. The reveal animation is
+    // only played when the chart goes from empty to populated instead of replaying on every sync.
+    val hasChartData = allValues.isNotEmpty()
     val reveal = remember { Animatable(0f) }
-    LaunchedEffect(active, loading) {
+    LaunchedEffect(active, loading, hasChartData) {
         if (!active) return@LaunchedEffect
-        reveal.snapTo(0f)
-        if (!loading) {
+        if (!hasChartData) {
+            reveal.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (reveal.value < 1f) {
             reveal.animateTo(
                 targetValue = 1f,
                 animationSpec = tween(REVEAL_DURATION_MS, easing = FastOutSlowInEasing),
@@ -121,16 +126,23 @@ fun TemperatureLineChart(
         }
     }
 
-    val shimmer = rememberInfiniteTransition(label = "temperature-loading")
-    val shimmerProgress by shimmer.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "temperature-loading-sweep",
-    )
+    // Only run the infinite sweep while the placeholder is actually on screen. Leaving it
+    // running when idle would invalidate the chart canvas every frame and make scrolling janky.
+    val shimmerProgress = if (loading && active) {
+        val shimmer = rememberInfiniteTransition(label = "temperature-loading")
+        val progress by shimmer.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1800, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "temperature-loading-sweep",
+        )
+        progress
+    } else {
+        0f
+    }
 
     val scrollState = rememberScrollState()
     var lastMaxValue by remember { mutableIntStateOf(0) }
@@ -157,13 +169,16 @@ fun TemperatureLineChart(
         DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault()).withZone(zone)
     }
     val xTickLabels = remember(points, labelStyle, textMeasurer, timeFormatter, zone) {
+        // Every visible day repeats the same clock labels, so measure each "HH:mm" once and
+        // reuse the layout instead of measuring one per data point.
+        val layouts = mutableMapOf<String, TextLayoutResult>()
         points.mapNotNull { point ->
             val localHour = Instant.ofEpochSecond(point.startEpochSecond).atZone(zone).hour
             if (localHour % 6 != 0) return@mapNotNull null
-            point.startEpochSecond to textMeasurer.measure(
-                timeFormatter.format(Instant.ofEpochSecond(point.startEpochSecond)),
-                labelStyle,
-            )
+            val text = timeFormatter.format(Instant.ofEpochSecond(point.startEpochSecond))
+            point.startEpochSecond to layouts.getOrPut(text) {
+                textMeasurer.measure(text, labelStyle)
+            }
         }
     }
     // Pre-measure the four day-part labels once instead of once per segment per frame.
@@ -257,6 +272,8 @@ fun TemperatureLineChart(
                             val plotHeight = (bottom - top).coerceAtLeast(0f)
                             val spanSeconds = (endHour - windowStart).toFloat().coerceAtLeast(1f)
                             val axisRange = (valueMax - valueMin).coerceAtLeast(0.0001)
+                            val visibleStart = scrollState.value.toFloat()
+                            val visibleEnd = visibleStart + viewportWidthPx
 
                             fun xFor(epochSecond: Long): Float =
                                 left + ((epochSecond - windowStart) / spanSeconds) * (right - left)
@@ -276,6 +293,10 @@ fun TemperatureLineChart(
 
                             xTickLabels.forEach { (epochSecond, labelLayout) ->
                                 val x = xFor(epochSecond)
+                                val halfLabel = labelLayout.size.width / 2f
+                                if (x + halfLabel < visibleStart || x - halfLabel > visibleEnd) {
+                                    return@forEach
+                                }
                                 drawLine(
                                     color = gridColor,
                                     start = Offset(x, top),
@@ -293,7 +314,8 @@ fun TemperatureLineChart(
                             }
 
                             // Time since the last sync: the readings are not missing, just pending.
-                            if (!loading) {
+                            // Kept on screen during a refresh when there is already data.
+                            if (!loading || hasChartData) {
                                 data.unsyncedRange?.let { range ->
                                     val xStart =
                                         xFor(range.startEpochSecond.coerceAtLeast(windowStart))
@@ -345,106 +367,115 @@ fun TemperatureLineChart(
                                     (value - LOADING_TEMPERATURE_CELSIUS) * reveal.value
 
                             var previousBaseline: BaselineSegment? = null
-                            if (!loading) {
-                                baselines.forEach { segment ->
-                                    val xStart = xFor(segment.startEpochSecond)
-                                    val xEnd = xFor(segment.endEpochSecond)
-                                    val celsius = displayValue(segment.celsius)
-                                    val y = yFor(celsius)
-                                    previousBaseline?.let { previous ->
-                                        drawLine(
-                                            color = baselineColor.copy(
-                                                alpha = 0.75f * reveal.value,
-                                            ),
-                                            start = Offset(xStart, yFor(displayValue(previous.celsius))),
-                                            end = Offset(xStart, y),
-                                            strokeWidth = 1.5.dp.toPx(),
-                                            pathEffect = dashEffect,
-                                        )
-                                    }
+                            baselines.forEach { segment ->
+                                val xStart = xFor(segment.startEpochSecond)
+                                val xEnd = xFor(segment.endEpochSecond)
+                                val celsius = displayValue(segment.celsius)
+                                val y = yFor(celsius)
+                                previousBaseline?.let { previous ->
                                     drawLine(
-                                        color = baselineColor.copy(alpha = 0.75f * reveal.value),
-                                        start = Offset(xStart, y),
-                                        end = Offset(xEnd, y),
+                                        color = baselineColor.copy(
+                                            alpha = 0.75f * reveal.value,
+                                        ),
+                                        start = Offset(xStart, yFor(displayValue(previous.celsius))),
+                                        end = Offset(xStart, y),
                                         strokeWidth = 1.5.dp.toPx(),
                                         pathEffect = dashEffect,
                                     )
-                                    previousBaseline = segment
                                 }
+                                drawLine(
+                                    color = baselineColor.copy(alpha = 0.75f * reveal.value),
+                                    start = Offset(xStart, y),
+                                    end = Offset(xEnd, y),
+                                    strokeWidth = 1.5.dp.toPx(),
+                                    pathEffect = dashEffect,
+                                )
+                                previousBaseline = segment
                             }
 
-                            if (!loading) {
-                                val path = Path()
-                                var drawing = false
-                                points.forEach { point ->
-                                    val median = point.medianCelsius
-                                    if (median == null) {
-                                        drawing = false
+                            val path = Path()
+                            var drawing = false
+                            points.forEach { point ->
+                                val median = point.medianCelsius
+                                if (median == null) {
+                                    drawing = false
+                                } else {
+                                    val x = xFor(
+                                        (point.startEpochSecond + point.endEpochSecond) / 2,
+                                    )
+                                    val y = yFor(displayValue(median))
+                                    if (drawing) {
+                                        path.lineTo(x, y)
                                     } else {
-                                        val x = xFor(
-                                            (point.startEpochSecond + point.endEpochSecond) / 2,
-                                        )
-                                        val y = yFor(displayValue(median))
-                                        if (drawing) {
-                                            path.lineTo(x, y)
-                                        } else {
-                                            path.moveTo(x, y)
-                                            drawing = true
-                                        }
+                                        path.moveTo(x, y)
+                                        drawing = true
                                     }
                                 }
-                                drawPath(
-                                    path = path,
+                            }
+                            drawPath(
+                                path = path,
+                                color = measuredColor.copy(alpha = reveal.value),
+                                style = Stroke(
+                                    width = 2.5.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round,
+                                ),
+                            )
+                            points.forEach { point ->
+                                val median = point.medianCelsius ?: return@forEach
+                                drawCircle(
                                     color = measuredColor.copy(alpha = reveal.value),
-                                    style = Stroke(
-                                        width = 2.5.dp.toPx(),
-                                        cap = StrokeCap.Round,
-                                        join = StrokeJoin.Round,
+                                    radius = 2.5.dp.toPx(),
+                                    center = Offset(
+                                        xFor((point.startEpochSecond + point.endEpochSecond) / 2),
+                                        yFor(displayValue(median)),
                                     ),
                                 )
-                                points.forEach { point ->
-                                    val median = point.medianCelsius ?: return@forEach
-                                    drawCircle(
-                                        color = measuredColor.copy(alpha = reveal.value),
-                                        radius = 2.5.dp.toPx(),
-                                        center = Offset(
-                                            xFor((point.startEpochSecond + point.endEpochSecond) / 2),
-                                            yFor(displayValue(median)),
-                                        ),
-                                    )
-                                }
                             }
 
                             if (loading) {
-                                // Flat placeholder line across the whole window, with a soft
-                                // highlight sweeping over the visible part of it.
-                                val placeholderY = yFor(LOADING_TEMPERATURE_CELSIUS)
-                                drawLine(
-                                    color = measuredColor.copy(alpha = 0.35f),
-                                    start = Offset(left, placeholderY),
-                                    end = Offset(right, placeholderY),
-                                    strokeWidth = 2.5.dp.toPx(),
-                                    cap = StrokeCap.Round,
-                                )
+                                // While there is data, the pending line continues horizontally from
+                                // the newest reading instead of hiding the chart behind a
+                                // placeholder. A genuinely empty chart sweeps across the window.
+                                val latest = points.lastOrNull { it.medianCelsius != null }
+                                val lineStart = latest?.let {
+                                    xFor((it.startEpochSecond + it.endEpochSecond) / 2)
+                                }?.coerceIn(left, right) ?: left
+                                val lineY = latest
+                                    ?.let { yFor(displayValue(it.medianCelsius!!)) }
+                                    ?: yFor(LOADING_TEMPERATURE_CELSIUS)
+                                if (right > lineStart) {
+                                    drawLine(
+                                        color = measuredColor.copy(alpha = 0.35f),
+                                        start = Offset(lineStart, lineY),
+                                        end = Offset(right, lineY),
+                                        strokeWidth = 2.5.dp.toPx(),
+                                        cap = StrokeCap.Round,
+                                    )
+                                }
                                 val sweepWidth = 96.dp.toPx()
-                                val sweepCenter = scrollState.value + shimmerProgress *
-                                    viewportWidthPx
-                                val sweepStart = (sweepCenter - sweepWidth / 2f)
-                                    .coerceIn(left, right)
-                                val sweepEnd = (sweepCenter + sweepWidth / 2f)
-                                    .coerceIn(left, right)
-                                if (sweepEnd > sweepStart) {
+                                // Limit the sweep to the visible part of the pending line and scale
+                                // it down when that part is short, so the highlight still visibly
+                                // travels instead of covering the whole gap at once.
+                                val segmentStart = maxOf(lineStart, visibleStart)
+                                val segmentEnd = minOf(right, visibleEnd)
+                                if (segmentEnd > segmentStart) {
+                                    val segmentLength = segmentEnd - segmentStart
+                                    val sweepLength = minOf(sweepWidth, segmentLength / 2f)
+                                    val travel = segmentLength - sweepLength
+                                    val sweepStart = segmentStart + travel * shimmerProgress
+                                    val sweepEnd = sweepStart + sweepLength
                                     drawLine(
                                         color = measuredColor.copy(alpha = 0.16f),
-                                        start = Offset(sweepStart, placeholderY),
-                                        end = Offset(sweepEnd, placeholderY),
+                                        start = Offset(sweepStart, lineY),
+                                        end = Offset(sweepEnd, lineY),
                                         strokeWidth = 10.dp.toPx(),
                                         cap = StrokeCap.Round,
                                     )
                                     drawLine(
                                         color = measuredColor,
-                                        start = Offset(sweepStart, placeholderY),
-                                        end = Offset(sweepEnd, placeholderY),
+                                        start = Offset(sweepStart, lineY),
+                                        end = Offset(sweepEnd, lineY),
                                         strokeWidth = 2.5.dp.toPx(),
                                         cap = StrokeCap.Round,
                                     )
@@ -452,8 +483,6 @@ fun TemperatureLineChart(
                             }
 
                             // Day-part separators and labels, drawn last so they stay legible.
-                            val visibleStart = scrollState.value.toFloat()
-                            val visibleEnd = visibleStart + viewportWidthPx
                             periodSegments.forEach { segment ->
                                 val xStart = xFor(segment.startEpochSecond)
                                 val xEnd = xFor(segment.endEpochSecond)

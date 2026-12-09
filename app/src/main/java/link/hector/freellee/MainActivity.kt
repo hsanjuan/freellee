@@ -265,7 +265,15 @@ private fun MainTabs(
         val index = tabs.indexOfFirst { it.key == "devices" }
         if (index >= 0) {
             selectedTabKey = "devices"
-            coroutineScope.launch { pagerState.animateScrollToPage(index) }
+            coroutineScope.launch {
+                // Jump across distant tabs instead of animating through every intermediate page,
+                // which would compose and measure all of their charts on the way.
+                if (kotlin.math.abs(index - pagerState.currentPage) > 1) {
+                    pagerState.scrollToPage(index)
+                } else {
+                    pagerState.animateScrollToPage(index)
+                }
+            }
         }
     }
 
@@ -279,7 +287,13 @@ private fun MainTabs(
                         onClick = {
                             selectedTabKey = tab.key
                             coroutineScope.launch {
-                                pagerState.animateScrollToPage(index)
+                                // Adjacent tabs slide; distant ones jump so the pager does not
+                                // compose every page in between during the animation.
+                                if (kotlin.math.abs(index - pagerState.currentPage) > 1) {
+                                    pagerState.scrollToPage(index)
+                                } else {
+                                    pagerState.animateScrollToPage(index)
+                                }
                             }
                         },
                         icon = { Icon(tab.icon, contentDescription = tab.label) },

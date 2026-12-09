@@ -14,9 +14,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.Bedtime
@@ -41,6 +42,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -68,6 +70,7 @@ import link.hector.freellee.ui.charts.StepsChartData
 import link.hector.freellee.ui.charts.TemperatureChartData
 import link.hector.freellee.ui.charts.TemperatureLineChart
 import link.hector.freellee.ui.charts.TodayStepsChart
+import link.hector.freellee.ui.charts.rememberChartReveal
 import link.hector.freellee.ui.theme.AccentAmber
 import link.hector.freellee.ui.theme.AccentBlue
 import link.hector.freellee.ui.theme.AccentGreen
@@ -180,6 +183,9 @@ fun DashboardScreen(
             isRefreshing = isRefreshing,
             state = rememberPullToRefreshState(),
             onRefresh = onSync,
+            // The cards already show where a sync is in progress; the floating pull-to-refresh
+            // spinner on top of them is redundant, so the gesture runs without an indicator.
+            indicator = {},
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
@@ -234,50 +240,45 @@ private fun UnifiedDashboard(
     }
     val lastHeartRate = heartRateRecords.lastOrNull()
     val lastTemperature = temperatureRecords.lastOrNull()
+    // Hoisted above the lazy list so scrolling a card away and back does not restart the reveal.
+    val chartReveal = rememberChartReveal(active)
 
-    LazyColumn(
+    Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
-            TemperatureSection(
-                lastRecord = lastTemperature,
-                chartData = chartData.temperature,
-                loading = chartLoading.temperature,
-                active = active,
-            )
-        }
+        TemperatureSection(
+            lastRecord = lastTemperature,
+            chartData = chartData.temperature,
+            loading = chartLoading.temperature,
+            active = active,
+        )
 
         if (sleepEnabled) {
-            item {
-                SleepSection(
-                    sleep = chartData.sleep,
-                    loading = chartLoading.sleep,
-                )
-            }
+            SleepSection(
+                sleep = chartData.sleep,
+                loading = chartLoading.sleep,
+            )
         }
 
         // Daily steps + rolling seven-day steps
-        item {
-            StepsSection(
-                dailySteps = dailySteps,
-                stepGoal = state?.stepGoal,
-                lastSyncTime = state?.lastSyncTime,
-                chartData = chartData.steps,
-                loading = chartLoading.steps,
-                active = active,
-            )
-        }
+        StepsSection(
+            dailySteps = dailySteps,
+            stepGoal = state?.stepGoal,
+            lastSyncTime = state?.lastSyncTime,
+            chartData = chartData.steps,
+            loading = chartLoading.steps,
+            reveal = chartReveal,
+        )
 
-        item {
-            HeartRateSection(
-                stats = heartRate,
-                lastRecord = lastHeartRate,
-                loading = heartRateLoading,
-            )
-        }
+        HeartRateSection(
+            stats = heartRate,
+            lastRecord = lastHeartRate,
+            loading = heartRateLoading,
+        )
     }
 }
 
@@ -288,7 +289,7 @@ private fun StepsSection(
     lastSyncTime: Instant?,
     chartData: StepsChartData,
     loading: Boolean,
-    active: Boolean,
+    reveal: State<Float>,
 ) {
     val syncTime = remember {
         DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault())
@@ -315,7 +316,7 @@ private fun StepsSection(
             }
             StepsBarChart(
                 data = chartData,
-                active = active,
+                reveal = reveal,
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -328,7 +329,7 @@ private fun StepsSection(
             Spacer(Modifier.height(4.dp))
             TodayStepsChart(
                 data = chartData,
-                active = active,
+                reveal = reveal,
                 modifier = Modifier.fillMaxWidth(),
             )
         }

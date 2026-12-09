@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -57,9 +58,15 @@ private val STEP_Y_AXIS_WIDTH = 40.dp
 /** How long the bars take to grow from the baseline to their value. */
 private const val STEP_REVEAL_DURATION_MS = 750
 
-/** Animates 0 → 1 each time [active] becomes true, so charts replay when the tab is shown. */
+/**
+ * Animates 0 → 1 each time [active] becomes true, so charts replay when the tab is shown.
+ *
+ * The returned state is read inside the chart draw scopes, which keeps the reveal animation on
+ * the draw phase instead of recomposing the whole card every frame. Hoisting this above the
+ * scrolling content also means scrolling a card out of view and back does not restart it.
+ */
 @Composable
-private fun rememberRevealProgress(active: Boolean): Float {
+internal fun rememberChartReveal(active: Boolean): State<Float> {
     val reveal = remember { Animatable(0f) }
     LaunchedEffect(active) {
         if (!active) return@LaunchedEffect
@@ -69,7 +76,7 @@ private fun rememberRevealProgress(active: Boolean): Float {
             animationSpec = tween(STEP_REVEAL_DURATION_MS, easing = FastOutSlowInEasing),
         )
     }
-    return reveal.value
+    return reveal.asState()
 }
 
 /**
@@ -81,12 +88,11 @@ private fun rememberRevealProgress(active: Boolean): Float {
 fun StepsBarChart(
     data: StepsChartData,
     modifier: Modifier = Modifier,
-    active: Boolean = true,
+    reveal: State<Float>,
 ) {
     val days = data.days
     val reference = data.referenceAverage
     val today = data.today
-    val reveal = rememberRevealProgress(active)
     val maxValue = maxOf(
         days.maxOfOrNull { it.steps }?.toDouble() ?: 0.0,
         reference ?: 0.0,
@@ -235,7 +241,7 @@ fun StepsBarChart(
                                     return@forEachIndexed
                                 }
                                 val barHeight =
-                                    (day.steps / axisMax * plotHeight * reveal).toFloat()
+                                    (day.steps / axisMax * plotHeight * reveal.value).toFloat()
                                 val barTop = bottom - barHeight
                                 val radius = min(4.dp.toPx(), barHeight / 2f)
                                 val path = Path().apply {
@@ -308,7 +314,7 @@ fun StepsBarChart(
 fun TodayStepsChart(
     data: StepsChartData,
     modifier: Modifier = Modifier,
-    active: Boolean = true,
+    reveal: State<Float>,
 ) {
     val intervals = data.todayIntervals
     if (intervals.isEmpty()) {
@@ -320,8 +326,6 @@ fun TodayStepsChart(
         )
         return
     }
-
-    val reveal = rememberRevealProgress(active)
 
     val zone = remember { ZoneId.systemDefault() }
     val dayStart = remember(data.today, zone) {
@@ -396,7 +400,7 @@ fun TodayStepsChart(
             val barLeft = xForOffset(startOffset)
             val barRight = xForOffset(endOffset)
             val barWidth = (barRight - barLeft - 0.5.dp.toPx()).coerceAtLeast(1f)
-            val barHeight = (interval.steps.toFloat() / maxSteps) * plotHeight * reveal
+            val barHeight = (interval.steps.toFloat() / maxSteps) * plotHeight * reveal.value
             drawRect(
                 color = AccentGreen.copy(alpha = 0.85f),
                 topLeft = Offset(barLeft, bottom - barHeight),
