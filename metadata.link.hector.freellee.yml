@@ -63,6 +63,12 @@ Builds:
     subdir: app
     gradle:
       - yes
+  - versionName: 0.0.10
+    versionCode: 10
+    commit: 3c1e9a528fc859fb9450db5d392f822f7aa8ddce
+    subdir: app
+    gradle:
+      - yes
 
 AllowedAPKSigningKeys: 7e8869ad1ee13f7bd6065208dd184745b77231406c1eb4748b45be7ddf1cbb06
 
@@ -82,5 +88,5 @@ MaintainerNotes: |-
 AutoUpdateMode: Version
 UpdateCheckMode: Tags
 UpdateCheckData: app/build.gradle.kts|versionCode\s*=\s*(\d+)|.|versionName\s*=\s*"([\d.]+)"
-CurrentVersion: 0.0.9
-CurrentVersionCode: 9
+CurrentVersion: 0.0.10
+CurrentVersionCode: 10
