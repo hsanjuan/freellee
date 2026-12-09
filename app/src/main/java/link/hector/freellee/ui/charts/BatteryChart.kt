@@ -28,8 +28,8 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Compact battery trend for the device card. The Y range follows the data with a little padding
- * so a slow decline is still visible instead of being flattened against a fixed 0–100 % axis.
+ * Compact battery trend for the device card. The Y axis is fixed at 100 % (top) to 0 % (bottom)
+ * so the charge level is read on an absolute scale.
  */
 @Composable
 fun BatteryLineChart(
@@ -48,12 +48,9 @@ fun BatteryLineChart(
         return
     }
 
-    val minValue = values.min()
-    val maxValue = values.max()
-    val padding = maxOf(2, (maxValue - minValue + 3) / 4)
-    val yMin = (minValue - padding).coerceAtLeast(0)
-    val yMax = (maxValue + padding).coerceAtMost(100)
-    val range = (yMax - yMin).coerceAtLeast(1)
+    val yMin = 0
+    val yMax = 100
+    val range = yMax - yMin
     val startLabel = remember(points) {
         DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()).format(points.first().date)
     }
