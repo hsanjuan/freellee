@@ -928,21 +928,37 @@ class OlleeViewModel(
             val existingHRKeys = existingHRRecords.map { it.tStart }.toSet()
             val existingCounterKeys = existingCounterRecords.map { it.tStart }.toSet()
             val existingStopwatchKeys = existingStopwatchRecords.map { it.tStart }.toSet()
-            val mergedTempRecords = existingTempRecords + temperatureRecords.filter { it.tStart !in existingTempKeys }
-            Log.d(VM_TAG, "sync: temp records: ${existingTempRecords.size} existing + ${temperatureRecords.filter { it.tStart !in existingTempKeys }.size} new (saving)")
-            val mergedHRRecords = existingHRRecords + heartRateRecords.filter { it.tStart !in existingHRKeys }
-            val mergedCounterRecords = existingCounterRecords + counterRecords.filter { it.tStart !in existingCounterKeys }
-            val mergedStopwatchRecords = existingStopwatchRecords + stopwatchRecords.filter { it.tStart !in existingStopwatchKeys }
-            
-            deviceStore.saveRecentRecords(
-                temperature = mergedTempRecords,
-                heartRate = mergedHRRecords,
-                counter = mergedCounterRecords,
-                stopwatch = mergedStopwatchRecords,
-            )
+            val newTemperatureRecords = temperatureRecords.filter { it.tStart !in existingTempKeys }
+            val newHeartRateRecords = heartRateRecords.filter { it.tStart !in existingHRKeys }
+            val newCounterRecords = counterRecords.filter { it.tStart !in existingCounterKeys }
+            val newStopwatchRecords = stopwatchRecords.filter { it.tStart !in existingStopwatchKeys }
+            val mergedTempRecords = existingTempRecords + newTemperatureRecords
+            Log.d(VM_TAG, "sync: temp records: ${existingTempRecords.size} existing + ${newTemperatureRecords.size} new (saving)")
+            val mergedHRRecords = existingHRRecords + newHeartRateRecords
+            val mergedCounterRecords = existingCounterRecords + newCounterRecords
+            val mergedStopwatchRecords = existingStopwatchRecords + newStopwatchRecords
+
+            val temperatureChanged = newTemperatureRecords.isNotEmpty() ||
+                existingTempRecords.size != existingTempPrunedCount
+            val recordsChanged = temperatureChanged ||
+                newHeartRateRecords.isNotEmpty() ||
+                newCounterRecords.isNotEmpty() ||
+                newStopwatchRecords.isNotEmpty()
+
+            // A sync with nothing new must not rewrite the (large) record stores or rebuild the
+            // temperature aggregates. This used to dominate the "Saving health data" phase.
+            if (recordsChanged) {
+                deviceStore.saveRecentRecords(
+                    temperature = mergedTempRecords,
+                    heartRate = mergedHRRecords,
+                    counter = mergedCounterRecords,
+                    stopwatch = mergedStopwatchRecords,
+                )
+            } else {
+                Log.d(VM_TAG, "sync: no new health records; skipping store rewrite")
+            }
 
             // Add new stopwatch records as pending activities (duration > 5 minutes)
-            val newStopwatchRecords = stopwatchRecords.filter { it.tStart !in existingStopwatchKeys }
             if (newStopwatchRecords.isNotEmpty()) {
                 Log.d(VM_TAG, "sync: ${newStopwatchRecords.size} new stopwatch records, checking for pending activities")
                 for (sw in newStopwatchRecords) {
@@ -965,7 +981,6 @@ class OlleeViewModel(
             }
 
             // Add new counter records as pending counter events
-            val newCounterRecords = counterRecords.filter { it.tStart !in existingCounterKeys }
             if (newCounterRecords.isNotEmpty()) {
                 Log.d(VM_TAG, "sync: ${newCounterRecords.size} new counter records, creating pending events")
                 for (cr in newCounterRecords) {
@@ -985,10 +1000,19 @@ class OlleeViewModel(
                 }
             }
 
-            val temperatureAggregates = refreshTemperatureAggregates(mergedTempRecords)
+            val existingAggregates = deviceStore.getTemperatureAggregates().first()
+            val temperatureAggregates = if (temperatureChanged || existingAggregates.isEmpty()) {
+                refreshTemperatureAggregates(mergedTempRecords)
+            } else {
+                existingAggregates
+            }
             // Legacy temperature records used readable ids, which Health Connect cannot delete.
             // Remove them once so the retained readings are written again under UUID ids.
-            if (migrateTemperatureIdsIfNeeded()) {
+            // After the migration, only write again when temperature readings actually changed.
+            val temperatureMigrationNeeded = !deviceStore.isTempHcUuidMigrated().first()
+            if (migrateTemperatureIdsIfNeeded() &&
+                (temperatureMigrationNeeded || newTemperatureRecords.isNotEmpty())
+            ) {
                 val tempWritten = healthConnectClient.writeSkinTemperatureRecords(
                     mergedTempRecords,
                     temperatureAggregates,
@@ -998,7 +1022,10 @@ class OlleeViewModel(
                 }
             }
             healthConnectClient.writeHeartRateRecords(heartRateRecords)
-            syncSleepToHealthConnect(deviceStore.getSleepSessions().first())
+            syncSleepToHealthConnect(
+                sessions = deviceStore.getSleepSessions().first(),
+                onlyMissing = true,
+            )
 
             deviceStore.saveLastSyncTime(Instant.now().epochSecond)
 
@@ -1455,7 +1482,10 @@ class OlleeViewModel(
      * Mirrors the stored sleep sessions into Health Connect: active sessions are (re)written
      * under their stable ids, and records for removed sessions are deleted.
      */
-    private suspend fun syncSleepToHealthConnect(sessions: List<SleepSession>) {
+    private suspend fun syncSleepToHealthConnect(
+        sessions: List<SleepSession>,
+        onlyMissing: Boolean = false,
+    ) {
         sleepHcMutex.withLock {
             if (!deviceStore.isSleepHcUuidMigrated().first()) {
                 if (!healthConnectClient.deleteAllOwnSleepSessions()) {
@@ -1477,7 +1507,9 @@ class OlleeViewModel(
             if (stale.isNotEmpty()) {
                 healthConnectClient.deleteSleepSessions(stale.toList())
             }
-            val written = healthConnectClient.writeSleepSessions(active).toSet()
+            // During a sync, sessions that were already exported do not need to be rewritten.
+            val toWrite = if (onlyMissing) active.filter { it.id !in previous } else active
+            val written = healthConnectClient.writeSleepSessions(toWrite).toSet()
             deviceStore.saveWrittenSleepRecordIds((previous - stale) + written)
             if (written.isNotEmpty() || stale.isNotEmpty()) {
                 deviceStore.saveHcSleepWrite(Instant.now().epochSecond, written.size)
