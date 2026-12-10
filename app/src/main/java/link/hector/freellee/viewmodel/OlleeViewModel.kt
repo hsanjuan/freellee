@@ -650,6 +650,7 @@ class OlleeViewModel(
             stepIntervals = intervals,
             nowEpochSecond = now,
             sampleSeconds = inferTemperatureSampleSeconds(temperatureRecords),
+            history = existing,
         )
         val merged = mergeSleepSessions(
             existing = existing,

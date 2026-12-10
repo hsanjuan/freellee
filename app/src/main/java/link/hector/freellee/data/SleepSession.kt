@@ -39,7 +39,7 @@ private const val WAKE_FALL_CELSIUS = 0.5
 private const val WAKE_BEFORE_SECONDS = 30L * 60L
 private const val WAKE_CONFIRM_SECONDS = 45L * 60L
 private const val WAKE_MOVEMENT_SECONDS = 30L * 60L
-private const val MIN_TEMP_COVERAGE = 0.4
+internal const val MIN_TEMP_COVERAGE = 0.4
 private const val MIN_DAY_RISE_CELSIUS = 0.4
 private const val MIN_SCORE = 0.45
 
@@ -193,6 +193,23 @@ fun sleepDayEndDate(
     ?: date.plusDays(1)
 
 /**
+ * Mean sleep per sleep day across [days], including naps. Days without any sleep count as zero,
+ * so the result is a true daily average over the whole window.
+ */
+fun averageSleepSecondsPerDay(
+    sessions: List<SleepSession>,
+    days: Collection<LocalDate>,
+    zone: ZoneId = ZoneId.systemDefault(),
+): Long? {
+    if (days.isEmpty()) return null
+    val total = sessions
+        .asSequence()
+        .filter { sleepDayKey(it.startEpochSecond, zone) in days }
+        .sumOf { it.durationSeconds }
+    return total.takeIf { it > 0 }?.div(days.size)
+}
+
+/**
  * Maps a wall-clock time onto a sleep day: times before 16:00 belong to the morning after
  * [date], so a 02:00 edit stays on the same night as a 22:00 start.
  */
@@ -223,6 +240,11 @@ fun inferSleepKind(
  * Detects sleep sessions across the whole day from zero-step runs, corroborated with the
  * temperature rise during the run and the fall afterwards.
  *
+ * [history] supplies recent confirmed and rejected sessions. From it, the detector learns the
+ * person's usual sleep and wake times, personal temperature thresholds, plausible duration and
+ * boundary corrections, plus a small local candidate classifier. A hybrid: the heuristics still
+ * generate candidates and remain the fallback when there is not enough history.
+ *
  * Step intervals are currently one hour, so boundaries are only as precise as the step data.
  * The same logic works with finer intervals when the firmware starts emitting them.
  */
@@ -233,6 +255,7 @@ fun detectSleepSessions(
     zone: ZoneId = ZoneId.systemDefault(),
     sampleSeconds: Int = TEMPERATURE_SAMPLE_SECONDS,
     detectionDays: Int = SLEEP_DETECTION_DAYS,
+    history: List<SleepSession> = emptyList(),
 ): List<SleepSession> {
     val windowStart = nowEpochSecond - detectionDays * SECONDS_PER_DAY
     val validTemps = temperatureRecords
@@ -243,14 +266,24 @@ fun detectSleepSessions(
         .filter { it.tEnd > it.tStart }
         .filter { it.tStart >= windowStart - SECONDS_PER_DAY && it.tStart <= nowEpochSecond }
         .sortedBy { it.tStart }
+    val personalization = SleepPersonalization.learn(
+        history = history,
+        temperatureRecords = validTemps,
+        nowEpochSecond = nowEpochSecond,
+        zone = zone,
+        sampleSeconds = sampleSeconds,
+        detectionDays = detectionDays,
+    )
 
     val candidates = stepRuns(intervals).mapNotNull { run ->
-        scoreRun(run, validTemps, zone, sampleSeconds)
+        scoreRun(run, validTemps, zone, sampleSeconds, personalization)
     }
     val rejoined = mergeSplitSessions(candidates, intervals, zone)
-    val refined = rejoined
-        .map { refineStartByTemperature(it, validTemps, zone) }
-        .map { refineEndByTemperature(it, validTemps, intervals, zone) }
+    val split = splitLongSessions(rejoined, validTemps, intervals, personalization, zone)
+    val refined = split
+        .map { personalization.applyLearnedBoundaries(it) }
+        .map { refineStartByTemperature(it, validTemps, personalization, zone) }
+        .map { refineEndByTemperature(it, validTemps, intervals, personalization, zone) }
     return classifyKinds(refined, zone)
 }
 
@@ -302,33 +335,29 @@ private fun scoreRun(
     temps: List<RecordItem>,
     zone: ZoneId,
     sampleSeconds: Int,
+    personalization: SleepPersonalization,
 ): SleepSession? {
     val duration = run.end - run.start
     if (duration < MIN_SESSION_SECONDS) return null
 
-    val during = medianTemperature(temps, run.start, run.end) ?: return null
-    val coverage = temperatureCoverage(temps, run.start, run.end, sampleSeconds)
-    if (coverage < MIN_TEMP_COVERAGE) return null
-
-    val pre = medianTemperature(temps, run.start - 2 * 3600, run.start)
-    val post = medianTemperature(temps, run.end, run.end + 2 * 3600)
-    val rise = if (pre == null) 0.0 else during - pre
-    val fall = if (post == null) 0.0 else during - post
-
-    val localStart = Instant.ofEpochSecond(run.start).atZone(zone)
-    val hour = localStart.hour
-    val isNight = hour >= 20 || hour < 6
+    val features = sleepCandidateFeatures(run.start, run.end, temps, zone, sampleSeconds)
+        ?: return null
+    if (features.coverage < MIN_TEMP_COVERAGE) return null
+    val rise = features.riseCelsius
+    val fall = features.fallCelsius
+    val isNight = features.isNight
 
     // A daytime zero-step block with a falling or flat temperature is usually quiet wakefulness.
     if (!isNight && rise < MIN_DAY_RISE_CELSIUS) return null
 
-    val durationHours = duration / 3600.0
+    val durationHours = features.durationHours
     val durationScore = if (isNight) {
         (durationHours / 6.0).coerceIn(0.0, 1.0)
     } else {
         (durationHours / 3.0).coerceIn(0.0, 1.0)
     }
-    val timePrior = when (hour) {
+    val hour = Instant.ofEpochSecond(run.start).atZone(zone).hour
+    val timePrior = personalization.schedule?.schedulePrior(features) ?: when (hour) {
         in 21..23, in 0..2 -> 1.0
         in 3..5 -> 0.85
         in 8..11 -> 0.9
@@ -338,10 +367,10 @@ private fun scoreRun(
     }
     val riseScore = (rise / 1.5).coerceIn(0.0, 1.0)
     val fallScore = (fall / 1.5).coerceIn(0.0, 1.0)
-    val coverageScore = ((coverage - MIN_TEMP_COVERAGE) / (1.0 - MIN_TEMP_COVERAGE))
-        .coerceIn(0.0, 1.0)
+    val coverageScore = ((features.coverage - MIN_TEMP_COVERAGE) /
+        (1.0 - MIN_TEMP_COVERAGE)).coerceIn(0.0, 1.0)
 
-    val score = if (isNight) {
+    val heuristicScore = if (isNight) {
         0.40 * durationScore +
             0.25 * timePrior +
             0.20 * riseScore +
@@ -354,6 +383,9 @@ private fun scoreRun(
             0.10 * fallScore +
             0.05 * coverageScore
     }
+    val score = personalization.candidateProbability(features)
+        ?.let { 0.4 * heuristicScore + 0.6 * it }
+        ?: heuristicScore
     if (score < MIN_SCORE) return null
     // Short nighttime bouts need stronger temperature support; otherwise they are usually
     // quiet wakefulness before bed or a recording gap.
@@ -420,6 +452,7 @@ private fun mergeSplitSessions(
 private fun refineStartByTemperature(
     session: SleepSession,
     temps: List<RecordItem>,
+    personalization: SleepPersonalization,
     zone: ZoneId,
 ): SleepSession {
     val hour = Instant.ofEpochSecond(session.startEpochSecond).atZone(zone).hour
@@ -431,8 +464,12 @@ private fun refineStartByTemperature(
     if (end - start < 2 * 3_600L) return session
 
     val preBaseline = medianTemperature(temps, start - 2 * 3_600L, start) ?: return session
+    val typicalStart = personalization.typicalMainStartEpoch(start, zone)
     var candidate = start + ONSET_MIN_SHIFT_SECONDS
-    val latestStart = minOf(end - 3_600L, start + ONSET_MAX_SHIFT_SECONDS)
+    val latestStart = minOf(
+        end - 3_600L,
+        maxOf(start + ONSET_MAX_SHIFT_SECONDS, (typicalStart ?: start) + 90 * 60L),
+    )
 
     while (candidate <= latestStart) {
         val first = medianTemperature(temps, candidate, candidate + ONSET_BUCKET_SECONDS)
@@ -442,8 +479,8 @@ private fun refineStartByTemperature(
             candidate + 2 * ONSET_BUCKET_SECONDS,
         )
         if (first != null && second != null &&
-            first >= preBaseline + ONSET_RISE_CELSIUS &&
-            second >= preBaseline + ONSET_SUSTAIN_CELSIUS
+            first >= preBaseline + personalization.onsetRiseCelsius &&
+            second >= preBaseline + personalization.onsetSustainCelsius
         ) {
             val before = medianTemperature(
                 temps,
@@ -459,6 +496,26 @@ private fun refineStartByTemperature(
         }
         candidate += ONSET_BUCKET_SECONDS
     }
+
+    // If the run began long before the person's usual bedtime and the early part never looks
+    // like sleep, trim it toward that learned bedtime instead of trusting the step gap.
+    if (typicalStart != null && start < typicalStart - 2 * 3_600L) {
+        val earlyEnd = minOf(typicalStart - 3_600L, end - 2 * 3_600L)
+        val early = if (earlyEnd > start) {
+            medianTemperature(temps, start, earlyEnd)
+        } else {
+            null
+        }
+        if (early != null && early < preBaseline + personalization.onsetRiseCelsius * 0.7) {
+            val newStart = maxOf(start + MIN_SESSION_SECONDS, typicalStart - 3_600L)
+            if (newStart > start && end - newStart >= MIN_SESSION_SECONDS) {
+                return session.copy(
+                    id = "$DETECTED_ID_PREFIX${newStart}_$end",
+                    startEpochSecond = newStart,
+                )
+            }
+        }
+    }
     return session
 }
 
@@ -471,6 +528,7 @@ private fun refineEndByTemperature(
     session: SleepSession,
     temps: List<RecordItem>,
     intervals: List<StepInterval>,
+    personalization: SleepPersonalization,
     zone: ZoneId,
 ): SleepSession {
     val hour = Instant.ofEpochSecond(session.startEpochSecond).atZone(zone).hour
@@ -480,37 +538,164 @@ private fun refineEndByTemperature(
     val end = session.endEpochSecond
     if (end - start < 2 * 3_600L) return session
 
-    val scanFrom = maxOf(start + 3_600L, end - WAKE_SCAN_SECONDS)
+    val typicalEnd = personalization.typicalMainEndEpoch(start, zone)
+    val scanFrom = maxOf(
+        start + 3_600L,
+        minOf(end - WAKE_SCAN_SECONDS, (typicalEnd ?: end) - 2 * 3_600L),
+    )
     val latestCandidate = end - ONSET_BUCKET_SECONDS
-    var candidate = scanFrom
-    while (candidate <= latestCandidate) {
-        // A temperature dip alone can be a mid-sleep fluctuation; require some movement as well.
+    val wake = findWakeEvent(
+        start = start,
+        end = end,
+        temps = temps,
+        intervals = intervals,
+        personalization = personalization,
+        from = scanFrom,
+        to = latestCandidate,
+    )
+    if (wake != null) {
+        return session.copy(
+            id = "$DETECTED_ID_PREFIX${start}_$wake",
+            endEpochSecond = wake,
+        )
+    }
+    return session
+}
+
+/**
+ * Splits a long run when it contains a clear wake and a later second sleep onset. This is what
+ * separates a night from a long late-morning second sleep when no steps were recorded in between.
+ */
+private fun splitLongSessions(
+    sessions: List<SleepSession>,
+    temps: List<RecordItem>,
+    intervals: List<StepInterval>,
+    personalization: SleepPersonalization,
+    zone: ZoneId,
+): List<SleepSession> = sessions.flatMap { session ->
+    val typicalEnd = personalization.typicalMainEndEpoch(session.startEpochSecond, zone)
+    val tooLong = session.durationSeconds > personalization.maxMainDurationSeconds
+    val runsPastUsualWake = typicalEnd != null &&
+        session.endEpochSecond > typicalEnd + 2 * 3_600L &&
+        session.durationSeconds > 4 * 3_600L
+    if (!tooLong && !runsPastUsualWake) {
+        return@flatMap listOf(session)
+    }
+    splitLongSession(session, temps, intervals, personalization, zone)
+        ?: listOf(session)
+}
+
+private fun splitLongSession(
+    session: SleepSession,
+    temps: List<RecordItem>,
+    intervals: List<StepInterval>,
+    personalization: SleepPersonalization,
+    zone: ZoneId,
+): List<SleepSession>? {
+    val start = session.startEpochSecond
+    val end = session.endEpochSecond
+    val typicalEnd = personalization.typicalMainEndEpoch(start, zone)
+    val searchFrom = maxOf(start + 2 * 3_600L, (typicalEnd ?: start) - 3 * 3_600L)
+    val searchTo = minOf(end - 2 * 3_600L, (typicalEnd ?: end) + 3 * 3_600L)
+    if (searchTo <= searchFrom) return null
+    val wake = findWakeEvent(
+        start = start,
+        end = end,
+        temps = temps,
+        intervals = intervals,
+        personalization = personalization,
+        from = searchFrom,
+        to = searchTo,
+    ) ?: return null
+    val secondStart = findOnsetAfter(
+        wakeEpochSecond = wake,
+        endEpochSecond = end,
+        temps = temps,
+        personalization = personalization,
+    ) ?: return null
+    if (wake - start < 45 * 60L || end - secondStart < 45 * 60L) return null
+    val confidence = maxOf(0.5, session.confidence - 0.05)
+    return listOf(
+        session.copy(
+            id = "$DETECTED_ID_PREFIX${start}_$wake",
+            endEpochSecond = wake,
+            confidence = confidence,
+        ),
+        session.copy(
+            id = "$DETECTED_ID_PREFIX${secondStart}_$end",
+            startEpochSecond = secondStart,
+            confidence = confidence,
+        ),
+    )
+}
+
+private fun findWakeEvent(
+    start: Long,
+    end: Long,
+    temps: List<RecordItem>,
+    intervals: List<StepInterval>,
+    personalization: SleepPersonalization,
+    from: Long,
+    to: Long,
+): Long? {
+    var candidate = maxOf(start + 3_600L, from)
+    val latest = minOf(end - ONSET_BUCKET_SECONDS, to)
+    while (candidate <= latest) {
         val moved = stepsBetween(
             intervals,
             candidate,
             candidate + WAKE_MOVEMENT_SECONDS,
         ) > 0
-        if (moved) {
-            val before = medianTemperature(temps, candidate - WAKE_BEFORE_SECONDS, candidate)
-            val after = medianTemperature(temps, candidate, candidate + ONSET_BUCKET_SECONDS)
-            val later = medianTemperature(
-                temps,
-                candidate + ONSET_BUCKET_SECONDS,
-                candidate + WAKE_CONFIRM_SECONDS,
-            )
-            if (before != null && after != null && later != null &&
-                before - after >= WAKE_FALL_CELSIUS &&
-                before - later >= WAKE_FALL_CELSIUS
-            ) {
-                return session.copy(
-                    id = "$DETECTED_ID_PREFIX${start}_$candidate",
-                    endEpochSecond = candidate,
-                )
-            }
+        val before = medianTemperature(temps, candidate - WAKE_BEFORE_SECONDS, candidate)
+        val after = medianTemperature(temps, candidate, candidate + ONSET_BUCKET_SECONDS)
+        val later = medianTemperature(
+            temps,
+            candidate + ONSET_BUCKET_SECONDS,
+            candidate + WAKE_CONFIRM_SECONDS,
+        )
+        val fall = if (before == null || after == null) null else before - after
+        val sustained = if (before == null || later == null) null else before - later
+        if (fall != null && sustained != null &&
+            fall >= personalization.wakeFallCelsius &&
+            sustained >= personalization.wakeFallCelsius &&
+            (moved || fall >= personalization.wakeFallCelsius * 1.5)
+        ) {
+            return candidate
         }
         candidate += ONSET_BUCKET_SECONDS
     }
-    return session
+    return null
+}
+
+private fun findOnsetAfter(
+    wakeEpochSecond: Long,
+    endEpochSecond: Long,
+    temps: List<RecordItem>,
+    personalization: SleepPersonalization,
+): Long? {
+    val baseline = medianTemperature(
+        temps,
+        wakeEpochSecond,
+        minOf(wakeEpochSecond + 3_600L, endEpochSecond),
+    ) ?: return null
+    var candidate = wakeEpochSecond + ONSET_BUCKET_SECONDS
+    val latest = endEpochSecond - 45 * 60L
+    while (candidate <= latest) {
+        val first = medianTemperature(temps, candidate, candidate + ONSET_BUCKET_SECONDS)
+        val second = medianTemperature(
+            temps,
+            candidate + ONSET_BUCKET_SECONDS,
+            candidate + 2 * ONSET_BUCKET_SECONDS,
+        )
+        if (first != null && second != null &&
+            first >= baseline + personalization.onsetRiseCelsius &&
+            second >= baseline + personalization.onsetSustainCelsius
+        ) {
+            return candidate
+        }
+        candidate += ONSET_BUCKET_SECONDS
+    }
+    return null
 }
 
 private fun stepsBetween(intervals: List<StepInterval>, from: Long, to: Long): Int {
@@ -734,7 +919,7 @@ private fun SleepSession.overlapSeconds(other: SleepSession): Long =
     (min(endEpochSecond, other.endEpochSecond) - max(startEpochSecond, other.startEpochSecond))
         .coerceAtLeast(0)
 
-private fun medianTemperature(temps: List<RecordItem>, from: Long, to: Long): Double? {
+internal fun medianTemperature(temps: List<RecordItem>, from: Long, to: Long): Double? {
     if (to <= from) return null
     return temps
         .asSequence()
@@ -744,7 +929,7 @@ private fun medianTemperature(temps: List<RecordItem>, from: Long, to: Long): Do
         .medianOrNull()
 }
 
-private fun temperatureCoverage(
+internal fun temperatureCoverage(
     temps: List<RecordItem>,
     from: Long,
     to: Long,

@@ -97,6 +97,7 @@ import link.hector.freellee.data.MIN_VALID_TEMPERATURE
 import link.hector.freellee.data.SleepSession
 import link.hector.freellee.data.SleepSessionKind
 import link.hector.freellee.data.SleepSessionSource
+import link.hector.freellee.data.averageSleepSecondsPerDay
 import link.hector.freellee.data.defaultSleepRange
 import link.hector.freellee.data.epochInSleepDay
 import link.hector.freellee.data.inProgressWindowSeconds
@@ -1121,10 +1122,7 @@ private fun SleepRhythmCard(
             zone,
         )) / 60.0
     }
-    val avgDuration = mainsByDay.values.filterNotNull()
-        .takeIf { it.isNotEmpty() }
-        ?.map { it.durationSeconds }
-        ?.average()
+    val avgDailySeconds = averageSleepSecondsPerDay(confirmed, days, zone)
     val bedtimeSpread = bedtimeOffsets
         .takeIf { it.size >= 2 }
         ?.let { offsets ->
@@ -1144,7 +1142,7 @@ private fun SleepRhythmCard(
             )
 
             Spacer(Modifier.height(8.dp))
-            if (avgDuration == null) {
+            if (avgDailySeconds == null) {
                 Text(
                     "Confirm a few sleep sessions to see your average duration and bedtime " +
                         "consistency.",
@@ -1157,8 +1155,8 @@ private fun SleepRhythmCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     RhythmStat(
-                        label = "Avg main sleep",
-                        value = formatSleepDuration(avgDuration.toLong()),
+                        label = "Avg daily sleep",
+                        value = formatSleepDuration(avgDailySeconds),
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),

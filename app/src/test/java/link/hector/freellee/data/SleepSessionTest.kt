@@ -811,6 +811,42 @@ class SleepSessionTest {
     }
 
     @Test
+    fun `daily sleep average includes naps and counts empty days as zero`() {
+        val sleepDay = nightDate.minusDays(1)
+        val main = SleepSession(
+            id = "main",
+            startEpochSecond = sleepDay.atTime(22, 0).atZone(zone).toEpochSecond(),
+            endEpochSecond = sleepDay.plusDays(1).atTime(6, 0).atZone(zone).toEpochSecond(),
+            kind = SleepSessionKind.MAIN,
+            confidence = 1.0,
+            source = SleepSessionSource.USER,
+        )
+        val nap = SleepSession(
+            id = "nap",
+            startEpochSecond = sleepDay.plusDays(1).atTime(10, 0).atZone(zone).toEpochSecond(),
+            endEpochSecond = sleepDay.plusDays(1).atTime(11, 0).atZone(zone).toEpochSecond(),
+            kind = SleepSessionKind.NAP,
+            confidence = 1.0,
+            source = SleepSessionSource.USER,
+        )
+        val napOnlyDay = sleepDay.minusDays(2)
+        val napOnly = SleepSession(
+            id = "nap-only",
+            startEpochSecond = napOnlyDay.atTime(18, 0).atZone(zone).toEpochSecond(),
+            endEpochSecond = napOnlyDay.atTime(20, 0).atZone(zone).toEpochSecond(),
+            kind = SleepSessionKind.NAP,
+            confidence = 1.0,
+            source = SleepSessionSource.USER,
+        )
+        val days = (0L..6L).map { sleepDay.minusDays(it) }
+
+        val average = averageSleepSecondsPerDay(listOf(main, nap, napOnly), days, zone)
+
+        // 8h main + 1h nap + 2h nap-only day, averaged over the full 7-day window.
+        assertEquals(11 * 3600L / 7, average)
+    }
+
+    @Test
     fun `sleep totals clip to the rolling windows`() {
         val running = SleepSession(
             id = "night",
@@ -909,6 +945,172 @@ class SleepSessionTest {
 
         assertEquals(1, sessions.size)
         assertEquals(SleepSessionKind.NAP, sessions.single().kind)
+    }
+
+    @Test
+    fun `learned bedtime trims an implausible early start`() {
+        val sleepDay = nightDate.minusDays(1)
+        val history = (1..7).map { daysAgo ->
+            val day = sleepDay.minusDays(daysAgo.toLong())
+            val start = day.plusDays(1).atTime(0, 30).atZone(zone).toEpochSecond()
+            val end = day.plusDays(1).atTime(7, 0).atZone(zone).toEpochSecond()
+            SleepSession(
+                id = "history-$daysAgo",
+                startEpochSecond = start,
+                endEpochSecond = end,
+                kind = SleepSessionKind.MAIN,
+                confidence = 1.0,
+                source = SleepSessionSource.USER,
+            )
+        }
+        val temps = buildList {
+            addAll(temperatureRange(nightDate.minusDays(1), 18, 24, 29.5))
+            // A weak rise: not enough for the fixed onset threshold, but the learned bedtime
+            // makes the 20:45 start implausible.
+            addAll(temperatureRange(nightDate, 0, 7, 30.0))
+            addAll(temperatureRange(nightDate, 7, 9, 29.5))
+        }
+        val steps = buildList {
+            add(step(nightDate.minusDays(1), 19, 300))
+            var start = sleepDay.atTime(20, 45).atZone(zone).toEpochSecond()
+            val end = nightDate.atTime(7, 0).atZone(zone).toEpochSecond()
+            while (start < end) {
+                add(StepInterval(tStart = start, tEnd = start + 900, steps = 0))
+                start += 900
+            }
+            add(step(nightDate, 7, 300))
+        }
+
+        val sessions = detectSleepSessions(
+            temperatureRecords = temps,
+            stepIntervals = steps,
+            nowEpochSecond = now(),
+            zone = zone,
+            history = history,
+        )
+
+        assertEquals(1, sessions.size)
+        assertEquals(
+            sleepDay.atTime(23, 30).atZone(zone).toEpochSecond(),
+            sessions.single().startEpochSecond,
+        )
+    }
+
+    @Test
+    fun `learned model rejects a recurring evening false positive`() {
+        val sleepDay = nightDate.minusDays(1)
+        val temps = mutableListOf<RecordItem>()
+        val history = mutableListOf<SleepSession>()
+        (1..7).forEach { daysAgo ->
+            val day = sleepDay.minusDays(daysAgo.toLong())
+            val start = day.plusDays(1).atTime(0, 30).atZone(zone).toEpochSecond()
+            val end = day.plusDays(1).atTime(7, 0).atZone(zone).toEpochSecond()
+            history += SleepSession(
+                id = "confirmed-$daysAgo",
+                startEpochSecond = start,
+                endEpochSecond = end,
+                kind = SleepSessionKind.MAIN,
+                confidence = 1.0,
+                source = SleepSessionSource.USER,
+                detectedStartEpochSecond = start,
+                detectedEndEpochSecond = end,
+                detectedConfidence = 1.0,
+            )
+            temps += temperatureRange(day.plusDays(1), 0, 7, 32.0)
+            temps += temperatureRange(day.plusDays(1), 7, 9, 30.0)
+        }
+        (1..4).forEach { daysAgo ->
+            val day = sleepDay.minusDays(daysAgo.toLong())
+            val start = day.atTime(19, 0).atZone(zone).toEpochSecond()
+            val end = day.atTime(22, 0).atZone(zone).toEpochSecond()
+            history += SleepSession(
+                id = "evening-$daysAgo",
+                startEpochSecond = start,
+                endEpochSecond = end,
+                kind = SleepSessionKind.NAP,
+                confidence = 0.6,
+                source = SleepSessionSource.DETECTED,
+                invalid = true,
+            )
+            temps += temperatureRange(day, 17, 19, 30.0)
+            temps += temperatureRange(day, 19, 22, 32.0)
+            temps += temperatureRange(day, 22, 24, 30.0)
+        }
+        temps += temperatureRange(nightDate.minusDays(1), 17, 19, 30.0)
+        temps += temperatureRange(nightDate.minusDays(1), 19, 22, 32.0)
+        temps += temperatureRange(nightDate.minusDays(1), 22, 24, 30.0)
+        val steps = buildList {
+            add(step(nightDate.minusDays(1), 18, 300))
+            var start = sleepDay.atTime(19, 0).atZone(zone).toEpochSecond()
+            val end = sleepDay.atTime(22, 0).atZone(zone).toEpochSecond()
+            while (start < end) {
+                add(StepInterval(tStart = start, tEnd = start + 900, steps = 0))
+                start += 900
+            }
+            add(step(nightDate.minusDays(1), 22, 300))
+        }
+
+        val sessions = detectSleepSessions(
+            temperatureRecords = temps,
+            stepIntervals = steps,
+            nowEpochSecond = now(),
+            zone = zone,
+            history = history,
+        )
+
+        assertTrue(sessions.none { session ->
+            session.startEpochSecond == sleepDay.atTime(19, 0).atZone(zone).toEpochSecond()
+        })
+    }
+
+    @Test
+    fun `a long run with a clear wake and second onset is split`() {
+        val sleepDay = nightDate.minusDays(1)
+        val history = (1..7).map { daysAgo ->
+            val day = sleepDay.minusDays(daysAgo.toLong())
+            SleepSession(
+                id = "history-$daysAgo",
+                startEpochSecond = day.atTime(23, 0).atZone(zone).toEpochSecond(),
+                endEpochSecond = day.plusDays(1).atTime(7, 0).atZone(zone).toEpochSecond(),
+                kind = SleepSessionKind.MAIN,
+                confidence = 1.0,
+                source = SleepSessionSource.USER,
+            )
+        }
+        val temps = buildList {
+            addAll(temperatureRange(nightDate.minusDays(1), 20, 23, 29.5))
+            addAll(temperatureRange(nightDate.minusDays(1), 23, 24, 32.0))
+            addAll(temperatureRange(nightDate, 0, 7, 32.0))
+            addAll(temperatureRange(nightDate, 7, 9, 30.0))
+            addAll(temperatureRange(nightDate, 9, 13, 32.0))
+            addAll(temperatureRange(nightDate, 13, 15, 30.0))
+        }
+        val steps = buildList {
+            add(step(nightDate.minusDays(1), 21, 300))
+            var start = sleepDay.atTime(22, 30).atZone(zone).toEpochSecond()
+            val end = nightDate.atTime(13, 0).atZone(zone).toEpochSecond()
+            while (start < end) {
+                add(StepInterval(tStart = start, tEnd = start + 900, steps = 0))
+                start += 900
+            }
+            add(step(nightDate, 13, 300))
+        }
+
+        val sessions = detectSleepSessions(
+            temperatureRecords = temps,
+            stepIntervals = steps,
+            nowEpochSecond = now(),
+            zone = zone,
+            history = history,
+        )
+
+        assertEquals(2, sessions.size)
+        val main = sessions.single { it.kind == SleepSessionKind.MAIN }
+        val nap = sessions.single { it.kind == SleepSessionKind.NAP }
+        assertEquals(nightDate.minusDays(1).atTime(23, 0).atZone(zone).toEpochSecond(), main.startEpochSecond)
+        assertEquals(nightDate.atTime(7, 0).atZone(zone).toEpochSecond(), main.endEpochSecond)
+        assertEquals(nightDate.atTime(9, 0).atZone(zone).toEpochSecond(), nap.startEpochSecond)
+        assertEquals(nightDate.atTime(13, 0).atZone(zone).toEpochSecond(), nap.endEpochSecond)
     }
 
     @Test
